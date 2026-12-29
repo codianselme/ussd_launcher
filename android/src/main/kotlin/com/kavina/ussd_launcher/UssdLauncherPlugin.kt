@@ -131,6 +131,9 @@ class UssdLauncherPlugin : FlutterPlugin, MethodCallHandler {
                     onUssdResult(message)
                     result.success(null)
                 }
+                override fun fail(message: String) {
+                    result.error("USSD_FAILED", message, null)
+                }
             }
         )
     }
