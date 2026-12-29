@@ -28,9 +28,15 @@ class UssdMultiSession(private val context: Context) {
     
     // Track session state
     private var totalOptionsToSend = 0
-    private var optionsSentSuccessfully = 0
+    private var responsesBeforeLastSend = 0
+    private var sessionId = 0
+    private val handler = Handler(Looper.getMainLooper())
 
     companion object {
+        private const val REPLY_TIMEOUT_MS = 20_000L
+        private const val FINAL_CAPTURE_DELAY_MS = 2_000L
+        private const val FINAL_RESPONSE_TIMEOUT_MS = 15_000L
+        private const val POLL_INTERVAL_MS = 500L
         private const val KEY_ERROR = "KEY_ERROR"
         private const val KEY_LOGIN = "KEY_LOGIN"
         
@@ -53,7 +59,7 @@ class UssdMultiSession(private val context: Context) {
         if (verifyAccessibilityAccess()) {
             dialUp(str, simSlot)
         } else {
-            this.callbackInvoke?.over("ACCESSIBILITY_NOT_ENABLED")
+            this.callbackInvoke?.fail("ACCESSIBILITY_NOT_ENABLED")
         }
     }
 
@@ -64,12 +70,15 @@ class UssdMultiSession(private val context: Context) {
         hashMap: HashMap<String, HashSet<String>>, 
         callbackInvoke: CallbackInvoke
     ) {
+        if (isRunning) {
+            callbackInvoke.fail("A USSD session is already running")
+            return
+        }
         this.callbackInvoke = callbackInvoke
         this.map = hashMap
         this.ussdOptionsQueue.clear()
         this.ussdOptionsQueue.addAll(options)
         this.totalOptionsToSend = options.size
-        this.optionsSentSuccessfully = 0
         
         println("UssdMultiSession: ══════════════════════════════════════════════")
         println("UssdMultiSession: Starting multi-session USSD")
@@ -86,7 +95,7 @@ class UssdMultiSession(private val context: Context) {
         if (verifyAccessibilityAccess()) {
             dialUp(str, simSlot)
         } else {
-            this.callbackInvoke?.over("ACCESSIBILITY_NOT_ENABLED")
+            this.callbackInvoke?.fail("ACCESSIBILITY_NOT_ENABLED")
         }
     }
 
@@ -102,19 +111,19 @@ class UssdMultiSession(private val context: Context) {
         if (verifyAccessibilityAccess() && verifyOverlay()) {
             dialUp(str, simSlot)
         } else {
-            this.callbackInvoke?.over("ACCESSIBILITY_OR_OVERLAY_NOT_ENABLED")
+            this.callbackInvoke?.fail("ACCESSIBILITY_OR_OVERLAY_NOT_ENABLED")
         }
     }
 
     private fun dialUp(str: String, simSlot: Int) {
         val hashMap = this.map
         if (hashMap == null || !hashMap.containsKey(KEY_ERROR) || !hashMap.containsKey(KEY_LOGIN)) {
-            this.callbackInvoke?.over("BAD_MAPPING_STRUCTURE")
+            this.callbackInvoke?.fail("BAD_MAPPING_STRUCTURE")
             return
         }
         
         if (str.isEmpty()) {
-            this.callbackInvoke?.over("EMPTY_USSD_CODE")
+            this.callbackInvoke?.fail("EMPTY_USSD_CODE")
             return
         }
         
@@ -124,85 +133,82 @@ class UssdMultiSession(private val context: Context) {
             val uri = Uri.parse("tel:$ussdCode")
             
             this.isRunning = true
-            setHideDialogs(true)
-            startOverlay(overlayMessage)
+            responsesBeforeLastSend = UssdAccessibilityService.responseCount
             
             context.startActivity(getActionCallIntent(uri, simSlot))
+            startOverlay(overlayMessage)
 
-            Handler(Looper.getMainLooper()).postDelayed({
+            handler.postDelayed({
                 sendNextUssdOption()
             }, initialDelayMs)
         } catch (e: Exception) {
-            this.callbackInvoke?.over("DIAL_ERROR: ${e.message}")
+            fail("DIAL_ERROR: ${e.message}")
         }
     }
 
     private fun sendNextUssdOption() {
-        if (ussdOptionsQueue.isNotEmpty()) {
-            val nextOption = ussdOptionsQueue.removeFirstOrNull()
-            if (nextOption != null) {
-                optionsSentSuccessfully++
-                println("UssdMultiSession: ────────────────────────────────────────")
-                println("UssdMultiSession: Sending option $optionsSentSuccessfully/$totalOptionsToSend: '$nextOption'")
-                println("UssdMultiSession: Remaining options: ${ussdOptionsQueue.size}")
-                println("UssdMultiSession: ────────────────────────────────────────")
-                sendUssdOption(nextOption)
+        val option = ussdOptionsQueue.removeFirstOrNull()
+        if (option == null) {
+            println("UssdMultiSession: All $totalOptionsToSend options sent, waiting for final response...")
+            handler.postDelayed({
+                awaitFinalResponse(FINAL_RESPONSE_TIMEOUT_MS)
+            }, optionDelayMs + FINAL_CAPTURE_DELAY_MS)
+            return
+        }
+
+        val step = totalOptionsToSend - ussdOptionsQueue.size
+        println("UssdMultiSession: Sending option $step/$totalOptionsToSend: '$option'")
+
+        val timeout = Runnable { fail("Timed out while sending option $step/$totalOptionsToSend") }
+        handler.postDelayed(timeout, REPLY_TIMEOUT_MS)
+
+        val session = sessionId
+        UssdAccessibilityService.sendReply(listOf(option)) { sent ->
+            // Ignore late answers from a session that already ended
+            if (session != sessionId || !isRunning) return@sendReply
+            handler.removeCallbacks(timeout)
+            if (sent) {
+                responsesBeforeLastSend = UssdAccessibilityService.responseCount
+                handler.postDelayed({ sendNextUssdOption() }, optionDelayMs)
+            } else {
+                fail("Could not send option $step/$totalOptionsToSend: no USSD input dialog")
             }
-        } else {
-            println("UssdMultiSession: ══════════════════════════════════════════════")
-            println("UssdMultiSession: ✓ All $totalOptionsToSend options processed successfully")
-            println("UssdMultiSession: Waiting for final USSD response...")
-            println("UssdMultiSession: ══════════════════════════════════════════════")
-            
-            // Give more time for the last response to be captured
-            // The last dialog needs time to appear and be read by accessibility service
-            Handler(Looper.getMainLooper()).postDelayed({
-                println("UssdMultiSession: Capturing final response...")
-                
-                // Wait additional time to ensure the last message is captured
-                Handler(Looper.getMainLooper()).postDelayed({
-                    try {
-                        println("UssdMultiSession: Ending session now...")
-                        cancelSession()
-                        stopOverlay()
-                        this.callbackInvoke?.over("SESSION_COMPLETED")
-                    } catch (e: Exception) {
-                        println("UssdMultiSession: Error ending session: ${e.message}")
-                        this.callbackInvoke?.over("SESSION_END_ERROR: ${e.message}")
-                    }
-                }, 2000)  // Additional 2s to capture the final message
-            }, optionDelayMs)  // First wait for the dialog to appear
         }
     }
 
-    private fun sendUssdOption(option: String) {
-        try {
-            // Send the option via accessibility service
-            UssdAccessibilityService.sendReply(listOf(option))
-            
-            // Wait for the reply to be processed and next dialog to appear
-            // The accessibility service will handle the actual input and confirmation
-            Handler(Looper.getMainLooper()).postDelayed({
-                // Check if there are more options
-                if (ussdOptionsQueue.isNotEmpty()) {
-                    println("UssdMultiSession: Waiting ${optionDelayMs}ms for next dialog...")
-                }
-                sendNextUssdOption()
-            }, optionDelayMs)
-        } catch (e: Exception) {
-            println("UssdMultiSession: ❌ Error sending option '$option': ${e.message}")
-            e.printStackTrace()
-            
-            // Don't fail immediately - try to continue with remaining options
-            if (ussdOptionsQueue.isNotEmpty()) {
-                println("UssdMultiSession: Attempting to continue with remaining options...")
-                Handler(Looper.getMainLooper()).postDelayed({
-                    sendNextUssdOption()
-                }, optionDelayMs)
-            } else {
-                callbackInvoke?.over("SEND_OPTION_ERROR: ${e.message}")
+    /** Succeed only if a message was captured after the last thing we sent. */
+    private fun awaitFinalResponse(remainingMs: Long) {
+        when {
+            UssdAccessibilityService.responseCount > responsesBeforeLastSend -> {
+                endSession()
+                takeCallback()?.over("SESSION_COMPLETED")
             }
+            remainingMs <= 0 -> fail("No USSD response received")
+            else -> handler.postDelayed({
+                awaitFinalResponse(remainingMs - POLL_INTERVAL_MS)
+            }, POLL_INTERVAL_MS)
         }
+    }
+
+    private fun fail(message: String) {
+        println("UssdMultiSession: Session failed: $message")
+        endSession()
+        takeCallback()?.fail(message)
+    }
+
+    private fun takeCallback(): CallbackInvoke? {
+        val callback = callbackInvoke
+        callbackInvoke = null
+        return callback
+    }
+
+    private fun endSession() {
+        if (!isRunning) return
+        isRunning = false
+        sessionId++
+        handler.removeCallbacksAndMessages(null)
+        stopOverlay()
+        UssdAccessibilityService.cancelSession()
     }
 
     private fun getActionCallIntent(uri: Uri, simSlot: Int): Intent {
@@ -286,28 +292,15 @@ class UssdMultiSession(private val context: Context) {
         }
     }
 
-    fun cancelSession(result: Result? = null) {
-        if (isRunning) {
-            isRunning = false
-            setHideDialogs(false)
-            stopOverlay()
-            
-            try {
-                UssdAccessibilityService.cancelSession()
-                result?.success(null)
-            } catch (e: Exception) {
-                println("UssdMultiSession: Error cancelling session: ${e.message}")
-                result?.error("CANCEL_ERROR", "Error cancelling session: ${e.message}", null)
-            }
-        } else {
-            result?.error("NO_ACTIVE_SESSION", "No USSD session is currently active", null)
+    fun cancelSession(result: Result) {
+        if (!isRunning) {
+            result.error("NO_ACTIVE_SESSION", "No USSD session is currently active", null)
+            return
         }
+        fail("USSD session cancelled")
+        result.success(null)
     }
 
-    fun setHideDialogs(hide: Boolean) {
-        UssdAccessibilityService.hideDialogs = hide
-    }
-    
     private fun startOverlay(message: String) {
         if (verifyOverlay()) {
             try {
@@ -344,5 +337,6 @@ class UssdMultiSession(private val context: Context) {
     interface CallbackInvoke {
         fun responseInvoke(message: String)
         fun over(message: String)
+        fun fail(message: String)
     }
 }

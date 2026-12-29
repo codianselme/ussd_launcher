@@ -1,3 +1,18 @@
+## 1.5.1
+
+### Bug Fixes
+* Fixed a crash on Android 14+ when the overlay permission was granted: the overlay service now declares the `specialUse` foreground service type.
+* Removed the automatic "Back" action sent on every new phone window during a multi-session, which dismissed USSD dialogs before the option could be typed.
+* Fixed multi-session reporting success when an option could not be sent or no response was received.
+
+### Behavior Changes
+* `multisessionUssd()` now throws a `PlatformException` with code `USSD_FAILED` when an option cannot be sent, no response arrives, the session is cancelled, a session is already running, or dialing fails.
+* Each option is sent only after the previous one has been confirmed.
+* Without the overlay permission, USSD dialogs are now visible during a session.
+
+### Publishing Note
+* Apps published on Google Play must declare the `specialUse` foreground service in the Play Console.
+
 ## 1.5.0
 
 ### New Features

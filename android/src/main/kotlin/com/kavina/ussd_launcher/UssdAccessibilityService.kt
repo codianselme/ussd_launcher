@@ -15,12 +15,16 @@ class UssdAccessibilityService : AccessibilityService() {
     companion object {
         private var instance: UssdAccessibilityService? = null
         private var pendingMessages: ArrayDeque<String> = ArrayDeque()
-        var hideDialogs = false
         private var lastUssdMessage: String? = null
         private var currentStepIndex = 0
         private var retryCount = 0
         private var isDialogReady = false
         private var lastDialogDetectedTime = 0L
+        private var replyCallback: ((Boolean) -> Unit)? = null
+
+        /** Number of distinct dialog messages captured since the process started. */
+        var responseCount = 0
+            private set
         
         // Optimized retries with faster response when dialog is detected
         private const val MAX_RETRIES = 10
@@ -59,7 +63,11 @@ class UssdAccessibilityService : AccessibilityService() {
             "cancel", "annuler", "cancelar", "abbrechen", "non", "no", "dismiss", "fermer", "close"
         )
 
-        fun sendReply(messages: List<String>) {
+        /**
+         * Queue a reply. [onResult] receives true once the confirm button has been
+         * clicked, false if the reply could not be sent.
+         */
+        fun sendReply(messages: List<String>, onResult: (Boolean) -> Unit = {}) {
             println("UssdAccessibilityService: ══════════════════════════════════════")
             println("UssdAccessibilityService: Setting pending messages: $messages")
             println("UssdAccessibilityService: ══════════════════════════════════════")
@@ -67,8 +75,15 @@ class UssdAccessibilityService : AccessibilityService() {
             pendingMessages.addAll(messages)
             retryCount = 0
             isDialogReady = false
+            replyCallback = onResult
             // Schedule reply attempt - will wait for dialog to be ready
-            instance?.scheduleReplyAttempt()
+            instance?.scheduleReplyAttempt() ?: finishReply(false)
+        }
+
+        private fun finishReply(sent: Boolean) {
+            val callback = replyCallback
+            replyCallback = null
+            callback?.invoke(sent)
         }
 
         fun cancelSession() {
@@ -106,6 +121,7 @@ class UssdAccessibilityService : AccessibilityService() {
             retryCount = 0
             isDialogReady = false
             lastDialogDetectedTime = 0L
+            replyCallback = null
             pendingMessages.clear()
         }
         
@@ -319,15 +335,10 @@ class UssdAccessibilityService : AccessibilityService() {
             scheduleReplyAttempt()
         } else {
             println("UssdAccessibilityService: ❌ Max retries ($MAX_RETRIES) reached, giving up on current message")
-            // Move to next message
-            val skippedMessage = pendingMessages.removeFirstOrNull()
-            println("UssdAccessibilityService: Skipped message: '$skippedMessage'")
+            pendingMessages.clear()
             retryCount = 0
             isDialogReady = false
-            if (pendingMessages.isNotEmpty()) {
-                println("UssdAccessibilityService: Moving to next message...")
-                scheduleReplyAttempt()
-            }
+            finishReply(false)
         }
     }
 
@@ -348,10 +359,12 @@ class UssdAccessibilityService : AccessibilityService() {
                 }, 300)
             } else {
                 button.recycle()
+                finishReply(clickSuccess)
             }
         } catch (e: Exception) {
             println("UssdAccessibilityService: Error clicking button: ${e.message}")
             button.recycle()
+            finishReply(false)
         }
     }
     
@@ -367,11 +380,13 @@ class UssdAccessibilityService : AccessibilityService() {
                     clickConfirmButtonWithRetry(freshButton, attempt)
                 } else {
                     // Try clicking any non-cancel button
-                    tryAlternativeConfirmMethods(root)
+                    finishReply(tryAlternativeConfirmMethods(root))
                 }
             } finally {
                 root.recycle()
             }
+        } else {
+            finishReply(false)
         }
         try {
             button.recycle()
@@ -416,7 +431,7 @@ class UssdAccessibilityService : AccessibilityService() {
         return confirmButton
     }
 
-    private fun tryAlternativeConfirmMethods(root: AccessibilityNodeInfo) {
+    private fun tryAlternativeConfirmMethods(root: AccessibilityNodeInfo): Boolean {
         val allButtons = findNodesByClassName(root, "android.widget.Button")
         
         // Sort buttons - prefer non-cancel buttons
@@ -443,19 +458,19 @@ class UssdAccessibilityService : AccessibilityService() {
             if (clickSuccess) {
                 println("UssdAccessibilityService: ✓ Successfully clicked: ${button.text}")
                 allButtons.forEach { it.recycle() }
-                return
+                return true
             }
         }
         allButtons.forEach { it.recycle() }
 
         // Try clicking by view ID as fallback
-        tryClickByViewId(root)
+        return tryClickByViewId(root)
     }
     
     /**
      * Try to click confirm button by common view IDs
      */
-    private fun tryClickByViewId(root: AccessibilityNodeInfo) {
+    private fun tryClickByViewId(root: AccessibilityNodeInfo): Boolean {
         val buttonIds = listOf(
             "android:id/button1",  // Positive button
             "android:id/button3",  // Neutral button
@@ -472,13 +487,14 @@ class UssdAccessibilityService : AccessibilityService() {
                 if (clickSuccess) {
                     println("UssdAccessibilityService: ✓ Clicked button by ID: $buttonId")
                     buttons.forEach { it.recycle() }
-                    return
+                    return true
                 }
                 buttons.forEach { it.recycle() }
             }
         }
         
         println("UssdAccessibilityService: ⚠️ No confirm button found by any method")
+        return false
     }
 
     private fun findNodesByClassName(root: AccessibilityNodeInfo?, className: String): List<AccessibilityNodeInfo> {
@@ -539,11 +555,6 @@ class UssdAccessibilityService : AccessibilityService() {
             return
         }
         
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && hideDialogs) {
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            return
-        }
-
         try {
             when (event.eventType) {
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
@@ -668,6 +679,7 @@ class UssdAccessibilityService : AccessibilityService() {
             // Send to Flutter if different from last message
             if (isValidUssdMessage(dialogContent) && dialogContent != lastUssdMessage) {
                 lastUssdMessage = dialogContent
+                responseCount++
                 println(">>> SENDING TO FLUTTER: ${dialogContent.take(50)}...")
                 UssdLauncherPlugin.onUssdResult(dialogContent)
             }
@@ -767,6 +779,7 @@ class UssdAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         instance = null
+        finishReply(false)
         pendingMessages.clear()
         lastUssdMessage = null
         currentStepIndex = 0
