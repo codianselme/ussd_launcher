@@ -8,9 +8,8 @@ A Flutter plugin to launch USSD requests and manage multi-step USSD sessions on 
 
 - ✅ Launch simple USSD requests (Android 5.0+)
 - ✅ Manage multi-step USSD sessions with automatic menu navigation
-- ✅ **Invisible Overlay**: Hides the system USSD dialogs during multi-session operations
-- ✅ Check and request necessary accessibility permissions
-- ✅ Full compatibility with Android 5.0+ (API 21+)
+- ✅ **Loading screen**: Hides the system USSD dialogs during multi-session operations
+- ✅ Check the accessibility service and open its settings
 - ✅ Handle USSD responses and errors gracefully
 - ✅ Get detailed information about available SIM cards
 - ✅ Support for dual-SIM devices
@@ -31,13 +30,21 @@ dependencies:
 
 ### Android Manifest
 
-The plugin automatically adds the necessary permissions and services to your merged manifest. However, ensure your `android/app/src/main/AndroidManifest.xml` includes the `xmlns:tools` attribute if you need to override anything.
+The plugin adds its permissions and its accessibility service to your merged manifest; you have nothing to declare.
 
-Required permissions used by the plugin:
+Permissions used by the plugin:
 - `CALL_PHONE`: To initiate calls.
 - `READ_PHONE_STATE`: To get SIM card information.
 
 The plugin also declares its accessibility service. Google Play requires apps using an accessibility service to declare and justify it.
+
+### Runtime permissions
+
+The plugin declares the permissions but does not ask the user for them. Request them before any call, for example with [`permission_handler`](https://pub.dev/packages/permission_handler) added to your own app:
+
+```dart
+if (!await Permission.phone.request().isGranted) return;
+```
 
 ### Accessibility Service
 
@@ -74,6 +81,8 @@ try {
 }
 ```
 
+On Android 7.1 and below, the call returns `USSD_INITIATED_LEGACY` and the answer arrives through `setUssdMessageListener()`.
+
 ### Multi-session USSD with automatic menu navigation
 
 ```dart
@@ -83,19 +92,25 @@ UssdLauncher.setUssdMessageListener((message) {
   // Handle the message in your UI
 });
 
-// 2. Launch multi-session USSD
-await UssdLauncher.multisessionUssd(
-  code: '*123#',
-  slotIndex: 0,                    // First SIM slot
-  options: ['1', '2', '3'],        // Menu options to select
-  initialDelayMs: 3500,            // Optional: delay before first option
-  optionDelayMs: 2000,             // Optional: delay between options
-  overlayMessage: 'Please wait...', // Optional: custom overlay message
-);
+// 2. Launch multi-session USSD. The future completes when the session ends.
+try {
+  await UssdLauncher.multisessionUssd(
+    code: '*123#',
+    slotIndex: 0,                     // First SIM slot
+    options: ['1', '2', '3'],         // Menu options to select
+    initialDelayMs: 3000,             // Optional: delay before first option
+    optionDelayMs: 2500,              // Optional: delay between options
+    overlayMessage: 'Please wait...', // Optional: loading screen message
+  );
+} on PlatformException catch (e) {
+  print('Session failed: ${e.message}'); // e.code is usually USSD_FAILED
+}
 
 // 3. Don't forget to remove listener when done
 UssdLauncher.removeUssdMessageListener();
 ```
+
+A session succeeds only if every option was typed and a response was received. The listener then gets a last message, `SESSION_COMPLETED`.
 
 ### Interactive mode
 
@@ -162,25 +177,37 @@ await UssdLauncher.cancelSession();
 | Code | Description |
 |------|-------------|
 | `ACCESSIBILITY_NOT_ENABLED` | Accessibility service is not enabled |
-| `PERMISSION_DENIED` | Required permissions not granted |
-| `USSD_FAILED` | USSD request failed |
+| `PERMISSION_DENIED` | Required permissions not granted (single session) |
+| `USSD_FAILED` | Request or session failed, including a multi-session that could not dial |
 | `INVALID_ARGUMENT` | Invalid parameter provided |
 | `NO_ACTIVE_SESSION` | No USSD session is currently active |
 | `SESSION_BUSY` | A reply is already being sent |
+| `UNSUPPORTED_API` | Android version too old for this feature |
+| `LEGACY_USSD_ERROR` | Could not dial (single session, Android 7.1 and below) |
+| `UNEXPECTED_ERROR` | Unexpected failure of a single-session request |
+
+`getSimCards()` returns an empty list instead of throwing, and `cancelSession()` does not throw.
+
+## Upgrading from 1.5
+
+- `multisessionUssd()` now throws when a session fails: wrap it in `try`/`catch`.
+- No overlay permission is needed any more. `isOverlayPermissionGranted()` and `openOverlaySettings()` are deprecated.
+- The plugin no longer adds `SYSTEM_ALERT_WINDOW`, `FOREGROUND_SERVICE` or `PROCESS_OUTGOING_CALLS`. Declare them yourself if your app needs them.
+- You can remove the accessibility `<service>` entry from your own manifest.
 
 ## Platform Support
 
 | Platform | Support |
 |----------|---------|
-| Android 5.0-7.1 (API 21-25) | ✅ Via Accessibility Service |
-| Android 8.0+ (API 26+) | ✅ Native TelephonyManager API |
+| Android 5.0-7.1 (API 21-25) | ✅ Single and multi-session via Accessibility Service. SIM list and loading screen need 5.1 |
+| Android 8.0+ (API 26+) | ✅ Single session via `TelephonyManager`, multi-session via Accessibility Service |
 | iOS | ❌ Not supported (Apple restrictions) |
 
 ## Important Notes
 
 - This plugin requires the accessibility service to be enabled for multi-session USSD.
 - Single-session USSD on Android 8+ works without accessibility service.
-- Multi-step USSD sessions may vary depending on mobile operators and countries.
+- Multi-step USSD sessions may vary depending on mobile operators, countries and phone manufacturers.
 - Delays may need adjustment based on network and operator response times.
 
 ## Troubleshooting

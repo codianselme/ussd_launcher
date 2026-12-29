@@ -38,8 +38,8 @@ class UssdLauncher {
   /// [code] - The initial USSD code to dial
   /// [slotIndex] - The SIM slot index (0 for first SIM, 1 for second)
   /// [options] - List of menu options to select automatically
-  /// [initialDelayMs] - Delay before sending first option (default: 3500ms)
-  /// [optionDelayMs] - Delay between options (default: 2000ms)
+  /// [initialDelayMs] - Delay before sending first option (default: 3000ms)
+  /// [optionDelayMs] - Delay between options (default: 2500ms)
   /// [overlayMessage] - Custom message to display on the overlay during the session
   ///
   /// [showOverlay] - Hide the USSD dialogs behind a loading screen (default: true)

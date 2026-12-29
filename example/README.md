@@ -1,16 +1,14 @@
 # ussd_launcher_example
 
-Demonstrates how to use the ussd_launcher plugin.
+Demo application for the `ussd_launcher` plugin. Android only: use a real phone with a SIM card.
 
-## Getting Started
+```bash
+flutter run
+```
 
-This project is a starting point for a Flutter application.
+1. Grant the phone permission when asked.
+2. Enable the accessibility service of the app in the Android settings.
+3. **Single Session**: enter a USSD code and send it.
+4. **Multi Session**: enter a code, add the options to select, then start. With "Mode interactif" on, the app answers each menu from code, using the option fields in order.
 
-A few resources to get you started if this is your first Flutter project:
-
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+Start with a code that triggers no payment, such as a balance check.
