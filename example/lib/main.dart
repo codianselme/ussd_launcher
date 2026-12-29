@@ -163,6 +163,8 @@ class _MultiSessionTabState extends State<MultiSessionTab> {
   final ScrollController _scrollController = ScrollController();
 
   String _sessionStatus = '';
+  bool _interactive = false;
+  int _nextReply = 0;
 
   @override
   void initState() {
@@ -171,6 +173,7 @@ class _MultiSessionTabState extends State<MultiSessionTab> {
 
     // Configurer le listener pour les messages USSD
     UssdLauncher.setUssdMessageListener(_onUssdMessageReceived);
+    UssdLauncher.setUssdDialogListener(_onUssdDialog);
   }
 
   /// Méthode appelée lorsque un message USSD est reçu.
@@ -217,38 +220,18 @@ class _MultiSessionTabState extends State<MultiSessionTab> {
     }
   }
 
-  Future<void> _checkOverlayPermission() async {
-    final isGranted = await UssdLauncher.isOverlayPermissionGranted();
-    if (!isGranted) {
-      if (mounted) {
-        showDialog(
-          context: context,
-          builder: (context) => AlertDialog(
-            title: const Text('Permission requise'),
-            content: const Text(
-                'Pour masquer le dialogue USSD, l\'application a besoin de la permission "Superposition sur d\'autres applications".'),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('Annuler'),
-              ),
-              TextButton(
-                onPressed: () {
-                  Navigator.pop(context);
-                  UssdLauncher.openOverlaySettings();
-                },
-                child: const Text('Ouvrir les paramètres'),
-              ),
-            ],
-          ),
-        );
+  /// In interactive mode the code answers: here, with the next option field.
+  Future<void> _onUssdDialog(String message, bool expectsInput) async {
+    if (!_interactive || !expectsInput) return;
+    try {
+      if (_nextReply < _optionControllers.length) {
+        await UssdLauncher.sendMessage(_optionControllers[_nextReply++].text);
+      } else {
+        await UssdLauncher.cancelSession();
       }
-    } else {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Permission d\'overlay déjà accordée')),
-        );
-      }
+    } catch (e) {
+      debugPrint('Erreur : $e');
+      await UssdLauncher.cancelSession();
     }
   }
 
@@ -260,13 +243,16 @@ class _MultiSessionTabState extends State<MultiSessionTab> {
     });
 
     try {
-      List<String> options =
-          _optionControllers.map((controller) => controller.text).toList();
+      _nextReply = 0;
+      final options = _interactive
+          ? <String>[]
+          : _optionControllers.map((controller) => controller.text).toList();
 
       await UssdLauncher.multisessionUssd(
         code: _ussdController.text,
         slotIndex: (_selectedSlotIndex ?? 0),
         options: options,
+        interactive: _interactive,
         overlayMessage: 'Traitement en cours, veuillez patienter...',
       );
       // Aucun besoin de gérer 'res1' ici, les messages sont reçus via le listener
@@ -356,12 +342,12 @@ class _MultiSessionTabState extends State<MultiSessionTab> {
               ],
             ),
             const SizedBox(height: 16),
-            OutlinedButton.icon(
-              onPressed: _checkOverlayPermission,
-              icon: const Icon(Icons.layers),
-              label: const Text('Vérifier Permission Overlay'),
+            SwitchListTile(
+              title: const Text('Mode interactif'),
+              subtitle: const Text('Répondre à chaque menu depuis le code'),
+              value: _interactive,
+              onChanged: (value) => setState(() => _interactive = value),
             ),
-            const SizedBox(height: 16),
             ElevatedButton(
               onPressed: _isLoading ? null : _launchMultiSessionUssd,
               child: const Text('Lancer USSD Multi-Session'),

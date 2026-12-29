@@ -1,13 +1,11 @@
 package com.kavina.ussd_launcher
 
 import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.graphics.Path
 import java.util.Locale
 
 class UssdAccessibilityService : AccessibilityService() {
@@ -25,6 +23,8 @@ class UssdAccessibilityService : AccessibilityService() {
         /** Number of distinct dialog messages captured since the process started. */
         var responseCount = 0
             private set
+        private var lastWindowId = -1
+        private var dialogListener: ((String, Boolean) -> Unit)? = null
         
         // Optimized retries with faster response when dialog is detected
         private const val MAX_RETRIES = 10
@@ -67,12 +67,10 @@ class UssdAccessibilityService : AccessibilityService() {
          * Queue a reply. [onResult] receives true once the confirm button has been
          * clicked, false if the reply could not be sent.
          */
-        fun sendReply(messages: List<String>, onResult: (Boolean) -> Unit = {}) {
-            println("UssdAccessibilityService: ══════════════════════════════════════")
-            println("UssdAccessibilityService: Setting pending messages: $messages")
-            println("UssdAccessibilityService: ══════════════════════════════════════")
+        fun sendReply(message: String, onResult: (Boolean) -> Unit) {
+            println("UssdAccessibilityService: Reply queued")
             pendingMessages.clear()
-            pendingMessages.addAll(messages)
+            pendingMessages.add(message)
             retryCount = 0
             isDialogReady = false
             replyCallback = onResult
@@ -86,37 +84,31 @@ class UssdAccessibilityService : AccessibilityService() {
             callback?.invoke(sent)
         }
 
-        fun cancelSession() {
-            instance?.let { service ->
-                try {
-                    val rootInActiveWindow = service.rootInActiveWindow
-                    rootInActiveWindow?.let { root ->
-                        val cancelButton = root.findAccessibilityNodeInfosByViewId("android:id/button2")
-                        val clicked = cancelButton?.firstOrNull()?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
-                        
-                        if (!clicked) {
-                            service.performGlobalAction(GLOBAL_ACTION_BACK)
-                        }
-                        
-                        cancelButton?.forEach { it.recycle() }
-                        root.recycle()
-                    }
-                    println("UssdAccessibilityService: USSD session cancelled")
-                    resetState()
-                } catch (e: Exception) {
-                    println("UssdAccessibilityService: Error cancelling session: ${e.message}")
-                }
-            }
-        }
-        
-        fun isServiceRunning(): Boolean = instance != null
-        
-        fun resetLastMessage() {
+        /** [onDialog] receives each new dialog and whether it has an input field. */
+        fun startSession(onDialog: (String, Boolean) -> Unit) {
             resetState()
+            dialogListener = onDialog
         }
-        
+
+        fun endSession() {
+            dialogListener = null
+            instance?.let {
+                it.handler.removeCallbacksAndMessages(null)
+                it.overlay.hide()
+                it.closeUssdDialog()
+            }
+            // Keep the last message so the closing dialog is not reported twice
+            replyCallback = null
+            pendingMessages.clear()
+        }
+
+        fun showOverlay(message: String) {
+            instance?.overlay?.show(message)
+        }
+
         private fun resetState() {
             lastUssdMessage = null
+            lastWindowId = -1
             currentStepIndex = 0
             retryCount = 0
             isDialogReady = false
@@ -132,6 +124,29 @@ class UssdAccessibilityService : AccessibilityService() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private val overlay by lazy { UssdOverlay(this) }
+
+    /** The active window, only if it belongs to a phone app: never read or type elsewhere. */
+    private fun ussdRoot(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val owner = root.packageName?.toString()
+        if (owner != packageName && isUssdPackage(owner)) return root
+        root.recycle()
+        return null
+    }
+
+    /** Dismiss the dialog left on screen, without sending "Back" to any other app. */
+    private fun closeUssdDialog() {
+        val root = ussdRoot() ?: return
+        val buttons = findNodesByClassName(root, "android.widget.Button")
+        if (buttons.isNotEmpty()) {
+            val cancel = buttons.firstOrNull {
+                it.text?.toString()?.lowercase(Locale.ROOT) in CANCEL_BUTTON_TEXTS
+            }
+            val clicked = cancel?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
+            if (!clicked) performGlobalAction(GLOBAL_ACTION_BACK)
+        }
+    }
     
     /**
      * Calculate progressive delay based on retry count
@@ -169,7 +184,7 @@ class UssdAccessibilityService : AccessibilityService() {
         println("UssdAccessibilityService: Dialog ready: $isDialogReady")
         println("UssdAccessibilityService: ────────────────────────────────────────")
 
-        val rootInActiveWindow = this.rootInActiveWindow
+        val rootInActiveWindow = ussdRoot()
         if (rootInActiveWindow == null) {
             println("UssdAccessibilityService: ⚠️ No active window available")
             retryIfNeeded()
@@ -308,7 +323,7 @@ class UssdAccessibilityService : AccessibilityService() {
      * Verify that the text was actually set in the input field
      */
     private fun verifyTextWasSet(expectedText: String): Boolean {
-        val root = this.rootInActiveWindow ?: return false
+        val root = ussdRoot() ?: return false
         try {
             val editText = findInputField(root)
             if (editText != null) {
@@ -372,7 +387,7 @@ class UssdAccessibilityService : AccessibilityService() {
      * Try alternative click methods
      */
     private fun tryAlternativeClick(button: AccessibilityNodeInfo, attempt: Int) {
-        val root = this.rootInActiveWindow
+        val root = ussdRoot()
         if (root != null) {
             try {
                 val freshButton = findConfirmButton(root)
@@ -399,7 +414,7 @@ class UssdAccessibilityService : AccessibilityService() {
      * Find and click the confirm button (legacy method for compatibility)
      */
     private fun clickConfirmButton() {
-        val rootInActiveWindow = this.rootInActiveWindow ?: return
+        val rootInActiveWindow = ussdRoot() ?: return
         
         try {
             val button = findConfirmButton(rootInActiveWindow)
@@ -528,6 +543,9 @@ class UssdAccessibilityService : AccessibilityService() {
     private fun isValidUssdMessage(message: String): Boolean {
         val lowerMessage = message.lowercase(Locale.ROOT)
         
+        // During a session, every dialog counts: "data volume" is a normal USSD answer
+        if (dialogListener != null) return true
+
         if (message.length < 3) return false
         
         val invalidPatterns = listOf(
@@ -585,7 +603,7 @@ class UssdAccessibilityService : AccessibilityService() {
         
         try {
             // Check if this is a valid USSD dialog
-            val root = this.rootInActiveWindow
+            val root = ussdRoot()
             if (root != null) {
                 val hasInputField = findInputField(root) != null
                 val hasButtons = findNodesByClassName(root, "android.widget.Button").isNotEmpty()
@@ -630,7 +648,7 @@ class UssdAccessibilityService : AccessibilityService() {
         val nodeInfo = event.source ?: return
         
         try {
-            val root = this.rootInActiveWindow
+            val root = ussdRoot()
             if (root != null) {
                 // Check if dialog is now ready (has all required elements)
                 val hasInputField = findInputField(root) != null
@@ -660,6 +678,9 @@ class UssdAccessibilityService : AccessibilityService() {
      * Extract dialog content and send to Flutter
      */
     private fun extractAndSendDialogContent(root: AccessibilityNodeInfo) {
+        // A spinner means the network has not answered yet
+        if (findNodesByClassName(root, "android.widget.ProgressBar").isNotEmpty()) return
+
         val dialogContent = getCompleteDialogContent(root)
         
         if (dialogContent != null && dialogContent.isNotBlank()) {
@@ -677,11 +698,15 @@ class UssdAccessibilityService : AccessibilityService() {
             println("")
             
             // Send to Flutter if different from last message
-            if (isValidUssdMessage(dialogContent) && dialogContent != lastUssdMessage) {
+            // The same text in a new window is a new answer (e.g. a menu shown again)
+            val isNew = dialogContent != lastUssdMessage || root.windowId != lastWindowId
+            if (isValidUssdMessage(dialogContent) && isNew) {
+                lastWindowId = root.windowId
                 lastUssdMessage = dialogContent
                 responseCount++
                 println(">>> SENDING TO FLUTTER: ${dialogContent.take(50)}...")
                 UssdLauncherPlugin.onUssdResult(dialogContent)
+                dialogListener?.invoke(dialogContent, findInputField(root) != null)
             }
         }
     }
@@ -778,6 +803,7 @@ class UssdAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        overlay.hide()
         instance = null
         finishReply(false)
         pendingMessages.clear()

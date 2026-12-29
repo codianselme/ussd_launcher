@@ -2,6 +2,7 @@ package com.kavina.ussd_launcher
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.provider.Settings
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
@@ -52,18 +53,18 @@ class UssdLauncherPlugin : FlutterPlugin, MethodCallHandler {
                 openAccessibilitySettings()
                 result.success(null)
             }
+            "sendMessage" -> handleSendMessage(call, result)
             "cancelSession" -> ussdMultiSession.cancelSession(result)
-            "isOverlayPermissionGranted" -> result.success(UssdOverlayService.canDrawOverlay(context))
-            "openOverlaySettings" -> {
-                UssdOverlayService.openOverlaySettings(context)
-                result.success(null)
-            }
+            // Kept for compatibility: the overlay no longer needs any permission
+            "isOverlayPermissionGranted" -> result.success(true)
+            "openOverlaySettings" -> result.success(null)
             else -> result.notImplemented()
         }
     }
 
     private fun handleSendUssdRequest(call: MethodCall, result: Result) {
-        if (!isAccessibilityServiceEnabled()) {
+        // Android 8+ gets the response from TelephonyManager, without accessibility
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O && !isAccessibilityServiceEnabled()) {
             openAccessibilitySettings()
             result.error(
                 "ACCESSIBILITY_NOT_ENABLED", 
@@ -96,46 +97,53 @@ class UssdLauncherPlugin : FlutterPlugin, MethodCallHandler {
         }
 
         val ussdCode = call.argument<String>("ussdCode")
-        val slotIndex = call.argument<Int>("slotIndex") ?: 0
-        val options = call.argument<List<String>>("options") ?: emptyList()
-        val overlayMessage = call.argument<String>("overlayMessage")
-        
-        // Optional configurable delays
-        call.argument<Int>("initialDelayMs")?.let { 
-            ussdMultiSession.initialDelayMs = it.toLong() 
-        }
-        call.argument<Int>("optionDelayMs")?.let { 
-            ussdMultiSession.optionDelayMs = it.toLong() 
-        }
-        
-        // Custom overlay message
-        overlayMessage?.let {
-            ussdMultiSession.overlayMessage = it
-        }
-        
         if (ussdCode.isNullOrEmpty()) {
             result.error("INVALID_ARGUMENT", "USSD code is required", null)
             return
         }
-        
-        ussdMultiSession.callUSSDWithMenu(
-            ussdCode, 
-            slotIndex, 
-            options, 
-            UssdMultiSession.createDefaultHashMap(), 
-            object : UssdMultiSession.CallbackInvoke {
-                override fun responseInvoke(message: String) {
-                    onUssdResult(message)
-                }
-                override fun over(message: String) {
-                    onUssdResult(message)
-                    result.success(null)
-                }
-                override fun fail(message: String) {
-                    result.error("USSD_FAILED", message, null)
+
+        val showOverlay = call.argument<Boolean>("showOverlay") ?: true
+        val request = UssdMultiSession.Request(
+            code = ussdCode,
+            simSlot = call.argument<Int>("slotIndex") ?: 0,
+            options = call.argument<List<String>>("options") ?: emptyList(),
+            interactive = call.argument<Boolean>("interactive") ?: false,
+            overlayMessage = if (showOverlay) call.argument<String>("overlayMessage") ?: "" else null,
+            initialDelayMs = call.argument<Int>("initialDelayMs")?.toLong()
+                ?: UssdMultiSession.DEFAULT_INITIAL_DELAY_MS,
+            optionDelayMs = call.argument<Int>("optionDelayMs")?.toLong()
+                ?: UssdMultiSession.DEFAULT_OPTION_DELAY_MS
+        )
+
+        ussdMultiSession.start(request, object : UssdMultiSession.Listener {
+            override fun onDialog(message: String, expectsInput: Boolean) {
+                handler.post {
+                    methodChannel?.invokeMethod(
+                        "onUssdDialog",
+                        mapOf("message" to message, "expectsInput" to expectsInput)
+                    )
                 }
             }
-        )
+
+            override fun onCompleted() {
+                onUssdResult("SESSION_COMPLETED")
+                // Posted so that the future completes after the messages are delivered
+                handler.post { result.success(null) }
+            }
+
+            override fun onFailed(message: String) {
+                handler.post { result.error("USSD_FAILED", message, null) }
+            }
+        })
+    }
+
+    private fun handleSendMessage(call: MethodCall, result: Result) {
+        val message = call.argument<String>("message")
+        if (message.isNullOrEmpty()) {
+            result.error("INVALID_ARGUMENT", "Message is required", null)
+            return
+        }
+        ussdMultiSession.sendMessage(message, result)
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
@@ -173,6 +181,8 @@ class UssdLauncherPlugin : FlutterPlugin, MethodCallHandler {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        // Never leave the overlay on screen without an application behind it
+        ussdMultiSession.cancelSession()
         channel.setMethodCallHandler(null)
         methodChannel = null
         ussdSessionUnique.dispose()

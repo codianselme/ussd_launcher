@@ -42,7 +42,18 @@ class UssdLauncher {
   /// [optionDelayMs] - Delay between options (default: 2000ms)
   /// [overlayMessage] - Custom message to display on the overlay during the session
   ///
+  /// [showOverlay] - Hide the USSD dialogs behind a loading screen (default: true)
+  /// [interactive] - Keep the session open after [options] and let the
+  /// application answer with [sendMessage]
+  ///
   /// Use [setUssdMessageListener] to receive USSD responses during the session.
+  ///
+  /// The future completes when the session ends. In interactive mode, that is
+  /// on a dialog without input field or on [cancelSession]. While it runs, the
+  /// USSD dialog (or the overlay) covers the application: replies must come from
+  /// code, or set [showOverlay] to false and let the user type in the dialog.
+  ///
+  /// Throws a [PlatformException] with code USSD_FAILED if the session fails.
   static Future<void> multisessionUssd({
     required String code,
     required int slotIndex,
@@ -50,6 +61,8 @@ class UssdLauncher {
     int? initialDelayMs,
     int? optionDelayMs,
     String? overlayMessage,
+    bool showOverlay = true,
+    bool interactive = false,
   }) async {
     try {
       await _channel.invokeMethod('multisessionUssd', {
@@ -59,6 +72,8 @@ class UssdLauncher {
         if (initialDelayMs != null) 'initialDelayMs': initialDelayMs,
         if (optionDelayMs != null) 'optionDelayMs': optionDelayMs,
         if (overlayMessage != null) 'overlayMessage': overlayMessage,
+        'showOverlay': showOverlay,
+        'interactive': interactive,
       });
     } on PlatformException catch (e) {
       print("UssdLauncher: Error in multi-session USSD: ${e.message}");
@@ -66,23 +81,58 @@ class UssdLauncher {
     }
   }
 
+  static void Function(String message)? _messageListener;
+  static void Function(String message, bool expectsInput)? _dialogListener;
+
   /// Sets a listener for USSD messages received during a session.
   ///
   /// [listener] - Callback function that receives USSD message strings
   ///
   /// This is essential for multi-session USSD to receive intermediate responses.
   static void setUssdMessageListener(void Function(String message) listener) {
-    _channel.setMethodCallHandler((call) async {
-      if (call.method == 'onUssdMessageReceived') {
-        final String ussdMessage = call.arguments as String;
-        listener(ussdMessage);
-      }
-    });
+    _messageListener = listener;
+    _channel.setMethodCallHandler(_handleCall);
   }
 
-  /// Removes the USSD message listener.
+  /// Sets a listener for the dialogs of a session, for interactive mode.
+  ///
+  /// [expectsInput] is true when the dialog waits for a reply, to be sent with
+  /// [sendMessage]. It is false for the final dialog. Dialogs answered by the
+  /// initial `options` are not reported.
+  static void setUssdDialogListener(
+      void Function(String message, bool expectsInput) listener) {
+    _dialogListener = listener;
+    _channel.setMethodCallHandler(_handleCall);
+  }
+
+  /// Removes the USSD message and dialog listeners.
   static void removeUssdMessageListener() {
+    _messageListener = null;
+    _dialogListener = null;
     _channel.setMethodCallHandler(null);
+  }
+
+  static Future<void> _handleCall(MethodCall call) async {
+    if (call.method == 'onUssdMessageReceived') {
+      _messageListener?.call(call.arguments as String);
+    } else if (call.method == 'onUssdDialog') {
+      final arguments = call.arguments as Map;
+      _dialogListener?.call(
+        arguments['message'] as String,
+        arguments['expectsInput'] as bool,
+      );
+    }
+  }
+
+  /// Sends a reply to the current dialog of an interactive session.
+  ///
+  /// Completes once the reply has been typed and confirmed. The session stays
+  /// open if it fails.
+  ///
+  /// Throws a [PlatformException] with code NO_ACTIVE_SESSION, SESSION_BUSY,
+  /// INVALID_ARGUMENT or USSD_FAILED.
+  static Future<void> sendMessage(String message) async {
+    await _channel.invokeMethod('sendMessage', {'message': message});
   }
 
   /// Gets information about available SIM cards.
@@ -134,7 +184,7 @@ class UssdLauncher {
 
   /// Cancels the current USSD session.
   ///
-  /// Only effective if a multi-session USSD is currently active.
+  /// This is the normal way to leave an interactive session.
   static Future<void> cancelSession() async {
     try {
       await _channel.invokeMethod('cancelSession');
@@ -143,28 +193,11 @@ class UssdLauncher {
     }
   }
 
-  /// Checks if the overlay permission (SYSTEM_ALERT_WINDOW) is granted.
-  ///
-  /// This permission is required to show the overlay during USSD sessions.
-  static Future<bool> isOverlayPermissionGranted() async {
-    try {
-      final bool isGranted =
-          await _channel.invokeMethod('isOverlayPermissionGranted');
-      return isGranted;
-    } on PlatformException catch (e) {
-      print("UssdLauncher: Error checking overlay permission: ${e.message}");
-      return false;
-    }
-  }
+  /// Always true: the overlay no longer requires a permission.
+  @Deprecated('The overlay no longer requires a permission')
+  static Future<bool> isOverlayPermissionGranted() async => true;
 
-  /// Opens the system overlay permission settings.
-  ///
-  /// Use this to guide users to enable the "Draw over other apps" permission.
-  static Future<void> openOverlaySettings() async {
-    try {
-      await _channel.invokeMethod('openOverlaySettings');
-    } on PlatformException catch (e) {
-      print("UssdLauncher: Error opening overlay settings: ${e.message}");
-    }
-  }
+  /// Does nothing: the overlay no longer requires a permission.
+  @Deprecated('The overlay no longer requires a permission')
+  static Future<void> openOverlaySettings() async {}
 }
