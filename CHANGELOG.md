@@ -1,3 +1,26 @@
+## 1.6.0
+
+### New Features
+* **Interactive mode** (#9): `multisessionUssd(interactive: true)` keeps the session open, `sendMessage()` answers each menu and `setUssdDialogListener()` tells whether a dialog expects input.
+* `showOverlay` parameter to show or hide the loading screen.
+
+### Improvements
+* The loading screen is now an accessibility overlay: no "draw over other apps" permission and no foreground service.
+* The accessibility service is declared by the plugin; apps no longer have to add it to their manifest.
+* Single-session requests on Android 8+ no longer require the accessibility service.
+
+### Bug Fixes
+* Ending a session no longer sends "Back" to an app that is not the phone app.
+* The service only reads and types in phone app windows.
+* Answers containing words such as "volume" are no longer ignored during a session.
+* The same menu shown twice is now reported twice.
+* Delays and overlay message no longer persist from one session to the next.
+
+### Breaking Changes
+* The iOS platform declaration was removed (USSD was never supported on iOS).
+* `SYSTEM_ALERT_WINDOW`, `FOREGROUND_SERVICE` and `PROCESS_OUTGOING_CALLS` are no longer added to your app.
+* `isOverlayPermissionGranted()` and `openOverlaySettings()` are deprecated and do nothing.
+
 ## 1.5.1
 
 ### Bug Fixes
@@ -11,7 +34,7 @@
 * Without the overlay permission, USSD dialogs are now visible during a session.
 
 ### Publishing Note
-* Apps published on Google Play must declare the `specialUse` foreground service in the Play Console.
+* Apps published on Google Play must declare the `specialUse` foreground service in the Play Console (no longer needed since 1.6.0).
 
 ## 1.5.0
 

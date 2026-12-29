@@ -116,6 +116,48 @@ void main() {
       );
     });
 
+    Future<void> fromNative(String method, Object arguments) =>
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+          channel.name,
+          channel.codec.encodeMethodCall(MethodCall(method, arguments)),
+          (_) {},
+        );
+
+    test('interactive mode and sendMessage reach the platform', () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return null;
+      });
+
+      await UssdLauncher.multisessionUssd(
+          code: '*123#', slotIndex: 0, interactive: true);
+      await UssdLauncher.sendMessage('1');
+
+      expect(calls[0].arguments['interactive'], isTrue);
+      expect(calls[0].arguments['showOverlay'], isTrue);
+      expect(calls[1].method, 'sendMessage');
+      expect(calls[1].arguments, {'message': '1'});
+    });
+
+    test('message and dialog listeners both receive events', () async {
+      final messages = <String>[];
+      final dialogs = <(String, bool)>[];
+      UssdLauncher.setUssdMessageListener(messages.add);
+      UssdLauncher.setUssdDialogListener(
+          (message, expectsInput) => dialogs.add((message, expectsInput)));
+
+      await fromNative('onUssdMessageReceived', 'Menu');
+      await fromNative(
+          'onUssdDialog', {'message': 'Menu', 'expectsInput': true});
+
+      expect(messages, ['Menu']);
+      expect(dialogs, [('Menu', true)]);
+      UssdLauncher.removeUssdMessageListener();
+    });
+
     test('setUssdMessageListener sets handler', () {
       String? receivedMessage;
       UssdLauncher.setUssdMessageListener((message) {

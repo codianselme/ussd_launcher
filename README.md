@@ -14,6 +14,7 @@ A Flutter plugin to launch USSD requests and manage multi-step USSD sessions on 
 - ✅ Handle USSD responses and errors gracefully
 - ✅ Get detailed information about available SIM cards
 - ✅ Support for dual-SIM devices
+- ✅ Interactive mode: decide each reply from the previous answer
 - ✅ Configurable delays for multi-session USSD
 - ✅ Multi-language button detection (EN, FR, ES, DE)
 
@@ -23,7 +24,7 @@ Add `ussd_launcher` as a dependency in your `pubspec.yaml` file:
 
 ```yaml
 dependencies:
-  ussd_launcher: ^1.3.0
+  ussd_launcher: ^1.6.0
 ```
 
 ## ⚙️ Setup
@@ -35,9 +36,8 @@ The plugin automatically adds the necessary permissions and services to your mer
 Required permissions used by the plugin:
 - `CALL_PHONE`: To initiate calls.
 - `READ_PHONE_STATE`: To get SIM card information.
-- `BIND_ACCESSIBILITY_SERVICE`: To interact with USSD dialogs.
-- `SYSTEM_ALERT_WINDOW`: To show the overlay that hides USSD dialogs.
-- `FOREGROUND_SERVICE`: To keep the overlay service active.
+
+The plugin also declares its accessibility service. Google Play requires apps using an accessibility service to declare and justify it.
 
 ### Accessibility Service
 
@@ -51,15 +51,9 @@ if (!await UssdLauncher.isAccessibilityEnabled()) {
 }
 ```
 
-### Overlay Permission (Optional)
+### Loading screen
 
-To hide the system USSD dialogs during a multi-session operation, the app needs the "Draw over other apps" permission.
-
-```dart
-if (!await UssdLauncher.isOverlayPermissionGranted()) {
-  await UssdLauncher.openOverlaySettings();
-}
-```
+During a multi-session, a loading screen hides the USSD dialogs. It needs no extra permission (Android 5.1+). Pass `showOverlay: false` to leave the dialogs visible.
 
 ## 📖 Usage
 
@@ -103,6 +97,33 @@ await UssdLauncher.multisessionUssd(
 UssdLauncher.removeUssdMessageListener();
 ```
 
+### Interactive mode
+
+Use it when the next reply depends on the previous answer.
+
+```dart
+UssdLauncher.setUssdDialogListener((message, expectsInput) async {
+  if (!expectsInput) return; // final answer, the session ends by itself
+  final reply = chooseReply(message); // your logic
+  if (reply == null) {
+    await UssdLauncher.cancelSession();
+  } else {
+    await UssdLauncher.sendMessage(reply);
+  }
+});
+
+await UssdLauncher.multisessionUssd(
+  code: '*123#',
+  slotIndex: 0,
+  interactive: true,
+  options: ['1'], // optional: menus to go through before your code takes over
+);
+```
+
+The USSD dialog (or the loading screen) covers your app during the session, so replies must come from code. To let the user answer, pass `showOverlay: false`: they type in the system dialog and your listeners receive each answer.
+
+The session fails if the network does not answer within 45 seconds, or if no reply is sent within 3 minutes. Operators usually close USSD sessions sooner.
+
 ### Get available SIM cards
 
 ```dart
@@ -126,12 +147,12 @@ await UssdLauncher.cancelSession();
 | Method | Description |
 |--------|-------------|
 | `sendUssdRequest()` | Send a single USSD request and get the response |
-| `multisessionUssd()` | Start a multi-step USSD session with auto-navigation |
+| `multisessionUssd()` | Start a multi-step USSD session (scripted or interactive) |
+| `sendMessage()` | Reply to the current dialog (interactive mode) |
+| `setUssdDialogListener()` | Be told of each dialog and whether it expects input |
 | `getSimCards()` | Get list of available SIM cards with details |
 | `isAccessibilityEnabled()` | Check if accessibility service is enabled |
 | `openAccessibilitySettings()` | Open system accessibility settings |
-| `isOverlayPermissionGranted()` | Check if overlay permission is granted |
-| `openOverlaySettings()` | Open system overlay permission settings |
 | `cancelSession()` | Cancel the current USSD session |
 | `setUssdMessageListener()` | Set listener for USSD messages |
 | `removeUssdMessageListener()` | Remove the message listener |
@@ -145,6 +166,7 @@ await UssdLauncher.cancelSession();
 | `USSD_FAILED` | USSD request failed |
 | `INVALID_ARGUMENT` | Invalid parameter provided |
 | `NO_ACTIVE_SESSION` | No USSD session is currently active |
+| `SESSION_BUSY` | A reply is already being sent |
 
 ## Platform Support
 
